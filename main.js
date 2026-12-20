@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Realistic Crash Physics
 // @namespace    https://geo-fs.com/
-// @version      2.9.2
+// @version      2.10.0
 // @description  Impact detection, heavy damage, wreck freezes on impact, charred fuselage, fuselage-wide fire + smoke, Repair Aircraft button.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -32,6 +32,9 @@
     charAmount: 0.93,           // 0..1 how strongly the model is recoloured
     sound: true,
     autoResetOnAircraftChange: true,
+    // crash physics is switched OFF for anything that is not an aircraft (matched against the
+    // vehicle's id / name / type, case-insensitive). Add words here to exclude more.
+    excludeRegex: /wing\s*-?suit|skydiv|parachutist|\bhuman\b|\bperson\b|\bpedestrian\b|\bcar\b|\btruck\b|\bbus\b|\bvan\b|\btractor\b|\bmotorc|\bbike\b|\bbicycle\b|\bsegway\b|\btank\b|\btrain\b|\blocomotive\b|\bboat\b|\bship\b|\byacht\b|\bferry\b|\bjet\s*ski\b|\bhovercraft\b|\brover\b|\bgolf\s*cart\b|\bsubmarine\b|\bcarrier\s*vehicle\b/i,
     quality: 'low',             // 'low' | 'medium' | 'high'  (lower = less lag)
     fireSeconds: 75             // fire stops emitting after this long (0 = burn until repaired)
   };
@@ -78,7 +81,10 @@
     events: [],            // crash / repair log, keyed by GeoFS recorder time
     inReplay: false,
     replayCrashed: false,
-    lastTapeEnd: null
+    lastTapeEnd: null,
+    excludeFor: null,
+    excludeResult: false,
+    excludeLabel: ''
   };
 
   const KT_TO_MS = 0.514444;
@@ -1084,9 +1090,47 @@
     }
   }
 
+  // text that identifies the current vehicle (id, name, type ...)
+  function vehicleLabel(ac) {
+    const parts = [];
+    const push = v => { if (typeof v === 'string' || typeof v === 'number') parts.push(String(v)); };
+    try { push(ac.id); push(ac.name); } catch (e) {}
+    try {
+      const r = ac.aircraftRecord;
+      if (r) { push(r.id); push(r.name); push(r.fullName); push(r.type); push(r.category); push(r.path); }
+    } catch (e) {}
+    try {
+      const d = ac.definition;
+      if (d) { push(d.name); push(d.type); push(d.category); }
+    } catch (e) {}
+    return parts.join(' | ').toLowerCase();
+  }
+
+  function isExcluded(ac) {
+    if (S.excludeFor === ac) return S.excludeResult;
+    const label = vehicleLabel(ac);
+    S.excludeFor = ac;
+    S.excludeResult = CFG.excludeRegex.test(label);
+    S.excludeLabel = label;
+    console.log('[Crash Physics]', S.excludeResult ? 'DISABLED for non-aircraft:' : 'active for:', label);
+    return S.excludeResult;
+  }
+
   function tick() {
     if (!ready()) return;
     const ac = geofs.aircraft.instance;
+
+    // not an aircraft (wingsuit, car, boat ...): no crash physics at all
+    if (isExcluded(ac)) {
+      S.lastAircraft = ac;
+      if (S.crashed || S.damage > 0 || S.tinted.length || S.fx.length || S.scrape.length ||
+          S.replayCrashed || (repairBtn && repairBtn.style.display !== 'none')) {
+        S.replayCrashed = false;
+        resetDamage();
+        clearVisuals();
+      }
+      return;
+    }
 
     // replay: show logged crash/repair events, run no live crash logic
     // (checked first so it works even if GeoFS pauses the sim during playback)
@@ -1160,12 +1204,14 @@
         events: S.events.slice(),
         inReplay: S.inReplay,
         replayCrashed: S.replayCrashed,
-        crashed: S.crashed
+        crashed: S.crashed,
+        vehicle: S.excludeLabel,
+        crashPhysicsDisabled: S.excludeResult
       };
       console.log('[Crash Physics debug]', info);
       return info;
     };
-    console.log('[GeoFS Crash Physics] v2.9.2 loaded');
+    console.log('[GeoFS Crash Physics] v2.10.0 loaded');
   }
 
   const wait = setInterval(() => {
