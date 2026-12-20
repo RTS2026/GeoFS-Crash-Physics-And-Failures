@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Realistic Crash Physics
 // @namespace    https://geo-fs.com/
-// @version      2.10.1
+// @version      2.11.0
 // @description  Impact detection, heavy damage, wreck freezes on impact, charred fuselage, fuselage-wide fire + smoke, Repair Aircraft button.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -19,9 +19,10 @@
   const CFG = {
     tickMs: 33,
     damageMultiplier: 1.7,      // global "how destructive" knob (1 = mild, 2+ = brutal)
-    hardLandingVS: 4.0,         // m/s  hard landing (~800 fpm)
-    severeLandingVS: 6.0,       // m/s  severe damage (~1200 fpm)
-    crashVS: 8.5,               // m/s  destroyed (~1700 fpm)
+    hardLandingVS: 5.0,         // m/s  hard landing (~1000 fpm)
+    severeLandingVS: 8.5,       // m/s  very hard landing (~1700 fpm)
+    crashVS: 13.0,              // m/s  destroyed (~2550 fpm) - only "crazy hard" crashes
+    wheelsLandingMaxDamage: 0.9,// a hard landing on the wheels alone can never total the aircraft
     crashDecelG: 5.0,           // g of sudden deceleration -> crash
     maxBankAtContact: 25,       // deg
     maxPitchDownAtContact: 12,  // deg
@@ -145,7 +146,7 @@
     const pool = recent.length ? recent : S.hist.slice(-3);
     if (!pool.length) return null;
     return {
-      sink: Math.max(...pool.map(s => -s.vsMs), 0),
+      sink: Math.max(...pool.slice(-2).map(s => -s.vsMs), 0),
       speedMs: Math.max(...pool.map(s => s.speedMs)),
       kias: Math.max(...pool.map(s => s.kias)),
       pitch: pool[pool.length - 1].pitch,
@@ -729,10 +730,14 @@
   }
 
   function applyImpact(info) {
-    const severity = info.severity * CFG.damageMultiplier;
+    // a hard landing on the wheels is survivable: no extra multiplier, capped damage, no crash
+    const wheels = !!info.wheelsOnly && !info.destroyed;
+    const severity = info.severity * (wheels ? 1 : CFG.damageMultiplier);
     const { reasons } = info;
     S.lastImpactTime = performance.now();
-    S.damage = Math.min(1, S.damage + severity);
+    S.damage = wheels
+      ? Math.max(S.damage, Math.min(CFG.wheelsLandingMaxDamage, S.damage + severity))
+      : Math.min(1, S.damage + severity);
 
     crashSound(Math.min(1, severity));
 
@@ -751,7 +756,14 @@
       return;
     }
 
-    if (severity > 0.5) {
+    if (wheels) {
+      // bent-gear / bruised-airframe territory: barely touches engines and controls
+      S.engineDamage = Math.min(1, S.engineDamage + severity * 0.05);
+      S.controlDamage = Math.min(1, S.controlDamage + severity * 0.05);
+      toast('<span style="color:#ffe066">' + (severity > 0.5 ? 'Very hard landing' : 'Hard landing') + '</span><br>' +
+            '<span style="font-weight:400;font-size:13px">' + reasons.join(' &bull; ') + '</span>',
+            severity > 0.5 ? '#e80' : '#cc0', 4000);
+    } else if (severity > 0.5) {
       S.engineDamage = Math.min(1, S.engineDamage + severity * 0.9);
       S.controlDamage = Math.min(1, S.controlDamage + severity * 0.6);
       toast('<span style="color:#ffaa33">SEVERE DAMAGE</span><br>' +
@@ -770,7 +782,7 @@
     const pre = preImpact();
     if (!pre) return;
     const reasons = [];
-    let severity = 0, destroyed = false;
+    let severity = 0, destroyed = false, other = false;
 
     if (pre.sink >= CFG.crashVS) {
       severity += 1.2; destroyed = true;
@@ -785,32 +797,38 @@
 
     if (pre.roll > CFG.maxBankAtContact && pre.kias > CFG.minSpeedForWingStrike) {
       severity += Math.min(1.3, (pre.roll - CFG.maxBankAtContact) / 20 + 0.5);
+      other = true;
       reasons.push('Wing strike (' + Math.round(pre.roll) + '° bank)');
       if (pre.roll > 45 && pre.kias > 60) destroyed = true;
     }
 
     if (pre.pitch < -CFG.maxPitchDownAtContact && pre.kias > 45) {
       severity += Math.min(1.3, (-pre.pitch - CFG.maxPitchDownAtContact) / 15 + 0.6);
+      other = true;
       reasons.push('Nose-first impact');
       if (-pre.pitch > 25 && pre.kias > 70) destroyed = true;
     }
 
     if (pre.pitch > CFG.maxPitchUpAtContact && pre.kias > 50) {
       severity += 0.35;
+      other = true;
       reasons.push('Tail strike');
     }
 
     if (gearRetracted(pre.gear) && pre.kias > CFG.gearUpScrapeSpeed) {
       severity += 0.1 + Math.min(0.15, pre.kias / 1000);
+      other = true;
       reasons.push('Belly landing');
     }
 
     if (pre.kias > 220 && pre.sink > 2) {
       severity += 0.9; destroyed = true;
+      other = true;
       reasons.push('High-speed impact');
     }
 
-    if (severity > 0.1) applyImpact({ severity, reasons, destroyed });
+    const wheelsOnly = !other && !destroyed && !gearRetracted(pre.gear);
+    if (severity > 0.1) applyImpact({ severity, reasons, destroyed, wheelsOnly });
   }
 
   function evaluateDecel() {
@@ -1207,7 +1225,7 @@
       console.log('[Crash Physics debug]', info);
       return info;
     };
-    console.log('[GeoFS Crash Physics] v2.10.1 loaded');
+    console.log('[GeoFS Crash Physics] v2.11.0 loaded');
   }
 
   const wait = setInterval(() => {
