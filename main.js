@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Realistic Crash Physics
 // @namespace    https://geo-fs.com/
-// @version      2.11.0
+// @version      2.16.0
 // @description  Impact detection, heavy damage, wreck freezes on impact, charred fuselage, fuselage-wide fire + smoke, Repair Aircraft button.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -36,6 +36,9 @@
     // crash physics is switched OFF for anything that is not an aircraft (matched against the
     // vehicle's id / name / type, case-insensitive). Add words here to exclude more.
     excludeRegex: /wing\s*-?suit|skydiv|parachutist|\bhuman\b|\bperson\b|\bpedestrian\b|\bcar\b|\btruck\b|\bbus\b|\bvan\b|\btractor\b|\bmotorc|\bbike\b|\bbicycle\b|\bsegway\b|\btank\b|\btrain\b|\blocomotive\b|\bboat\b|\bship\b|\byacht\b|\bferry\b|\bjet\s*ski\b|\bhovercraft\b|\brover\b|\bgolf\s*cart\b|\bsubmarine\b|\bcarrier\s*vehicle\b/i,
+    fireOpacity: 0.913,         // fire + smoke opacity (0..1) - high = you can't see through it
+    thickness: 1.6,             // extra fire/smoke density multiplier (raise for even thicker, costs FPS)
+    adaptive: true,             // auto-scale fire density to keep your FPS up (and cull when far away)
     quality: 'low',             // 'low' | 'medium' | 'high'  (lower = less lag)
     fireSeconds: 75             // fire stops emitting after this long (0 = burn until repaired)
   };
@@ -85,7 +88,8 @@
     lastTapeEnd: null,
     excludeFor: null,
     excludeResult: false,
-    excludeLabel: ''
+    excludeLabel: '',
+    perfScale: 1
   };
 
   const KT_TO_MS = 0.514444;
@@ -337,7 +341,7 @@
     const g = c.getContext('2d');
     const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
     gr.addColorStop(0, 'rgba(255,255,255,1)');
-    gr.addColorStop(0.45, 'rgba(255,255,255,0.7)');
+    gr.addColorStop(0.8, 'rgba(255,255,255,1)');
     gr.addColorStop(1, 'rgba(255,255,255,0)');
     g.fillStyle = gr;
     g.fillRect(0, 0, 64, 64);
@@ -371,13 +375,34 @@
     } catch (e) {}
 
     // 2) length estimate from the 3D model's bounding sphere (covers whole airframe)
+    let boundR = 0;
     try {
       const models = scanModels(ac.object3d || ac, 5);
       models.forEach(m => {
         const r = m.boundingSphere && m.boundingSphere.radius;
-        if (r && isFinite(r)) L = Math.max(L, r * 1.8);
+        if (r && isFinite(r)) { L = Math.max(L, r * 1.8); boundR = Math.max(boundR, r); }
       });
     } catch (e) {}
+
+    // 2b) wings: half-span, position along the fuselage and height, from the wing/aileron/flap parts
+    let wingHalf = 0, wingY = 0, wingZ = 0;
+    try {
+      const parts = ac.definition.parts;
+      if (Array.isArray(parts)) {
+        const xs = [], ys = [], zs = [];
+        parts.forEach(pt => {
+          if (pt && /wing|aileron|flap|slat|spoiler/i.test(pt.name || '') && Array.isArray(pt.position)) {
+            xs.push(Math.abs(pt.position[0])); ys.push(pt.position[1]); zs.push(pt.position[2]);
+          }
+        });
+        const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+        if (xs.length && Math.max(...xs) > 1.5) {
+          wingHalf = Math.max(...xs) * 1.2;
+          wingY = avg(ys); wingZ = avg(zs);
+        }
+      }
+    } catch (e) {}
+    if (!wingHalf) wingHalf = boundR ? boundR * 0.9 : L * 0.45;   // fallback: from model size
 
     // 3) cockpit camera position (aircraft-local: x right, y forward, z up)
     try {
@@ -392,7 +417,9 @@
     let noseY = L / 2;
     if (cockpit) noseY = Math.max(noseY, cockpit[1] + 2.5);
     const tailY = Math.min(-L / 2, noseY - L);
-    return { L, h: headingRad(), noseY, tailY, cockpit };
+    wingHalf = Math.max(3, Math.min(45, wingHalf));
+    wingY = Math.max(tailY, Math.min(noseY, wingY));
+    return { L, h: headingRad(), noseY, tailY, cockpit, wingHalf, wingY, wingZ };
   }
 
   // Matrix that maps aircraft-local coords (x right, y forward, z up) to world,
@@ -426,8 +453,20 @@
     return Cesium.Matrix4.multiply(fxMatrix(), local, new Cesium.Matrix4());
   }
 
+  // Cesium culls a particle system when its (inaccurate) bounding volume leaves the view, which
+  // made the fire blink in and out as the camera turned. Switch that culling off for our systems.
+  function disableCulling() {
+    S.fx.forEach(ps => {
+      try {
+        const bc = ps._billboardCollection;
+        if (bc && bc._colorCommands) bc._colorCommands.forEach(c => { c.cull = false; });
+      } catch (e) {}
+    });
+  }
+
   // Keep fire/smoke emitters glued to the aircraft as it moves
   function updateFollow() {
+    disableCulling();
     if (!S.fxFollow.length || !ready()) return;
     try {
       const m = poseMatrix();
@@ -449,6 +488,18 @@
     S.followHooked = true;
   }
 
+  // Emits from a random point inside a w x l x h box, moving straight up (+z).
+  // `lat` = sideways jitter (0 = perfectly vertical). Cesium accepts any object with emit().
+  function upEmitter(w, l, h, lat) {
+    const V = Cesium.Cartesian3;
+    return {
+      emit(particle) {
+        particle.position = new V((Math.random() - 0.5) * w, (Math.random() - 0.5) * l, (Math.random() - 0.5) * h);
+        particle.velocity = new V((Math.random() - 0.5) * lat, (Math.random() - 0.5) * lat, 1);
+      }
+    };
+  }
+
   function addSystem(opts) {
     const scene = getScene();
     if (!scene) return null;
@@ -463,7 +514,9 @@
     opts.maximumImageSize = sz(opts.maxSize);
     delete opts.minSize; delete opts.maxSize;
     if (hasMeters) opts.sizeInMeters = true;
+    const base = opts.emissionRate || 0;
     const ps = new Cesium.ParticleSystem(opts);
+    ps.__base = base;
     scene.primitives.add(ps);
     S.fx.push(ps);
     if (follow) S.fxFollow.push(ps);
@@ -476,17 +529,17 @@
     try {
       S.crashMatrix = fxMatrix();
       S.crashGeom = crashGeometry();
-      const C = Cesium.Color;
+      const C = Cesium.Color, OP = CFG.fireOpacity;
       const R = Math.max(3, S.crashGeom.L / 4);
       const burst = n => { const k = Math.max(8, Math.round(n * Q.burst)); return [new Cesium.ParticleBurst({ time: 0, minimum: k, maximum: k + 10 })]; };
 
       addSystem({   // fireball
         emitter: new Cesium.SphereEmitter(R), emissionRate: 0, bursts: burst(140),
         loop: false, lifetime: 1,
-        startColor: new C(1, 0.9, 0.5, 1), endColor: new C(1, 0.25, 0, 0),
+        startColor: new C(1, 0.9, 0.5, OP), endColor: new C(1, 0.3, 0.02, OP * 0.5),
         startScale: 1, endScale: 4,
         minimumParticleLife: 0.8, maximumParticleLife: 2.0,
-        minimumSpeed: 8, maximumSpeed: 30, minSize: 10, maxSize: 18
+        minimumSpeed: 8, maximumSpeed: 30, minSize: 14, maxSize: 26
       });
       addSystem({   // sparks / debris glow
         emitter: new Cesium.SphereEmitter(R * 0.6), emissionRate: 0, bursts: burst(90),
@@ -497,12 +550,12 @@
         minimumSpeed: 20, maximumSpeed: 60, minSize: 0.8, maxSize: 2
       });
       addSystem({   // black smoke puff
-        emitter: new Cesium.SphereEmitter(R), emissionRate: 0, bursts: burst(60),
+        emitter: upEmitter(R * 1.6, R * 1.6, R, 0.5), emissionRate: 0, bursts: burst(60),
         loop: false, lifetime: 1,
-        startColor: new C(0.08, 0.08, 0.08, 0.9), endColor: new C(0.25, 0.25, 0.25, 0),
+        startColor: new C(0.06, 0.05, 0.05, OP), endColor: new C(0.18, 0.17, 0.16, OP * 0.65),
         startScale: 1, endScale: 5,
         minimumParticleLife: 3, maximumParticleLife: 6,
-        minimumSpeed: 4, maximumSpeed: 15, minSize: 10, maxSize: 18
+        minimumSpeed: 5, maximumSpeed: 16, minSize: 18, maxSize: 30
       });
       // one-shot blast systems are finished after a few seconds; remove them
       const blast = S.fx.slice();
@@ -512,68 +565,94 @@
     setTimeout(() => { if (wrecked()) startFire(); }, 300);
   }
 
-  // Fire from nose to tail, plus flames wrapped around the cockpit
+  // Per-particle turbulence: wobbling lateral forces (flicker / eddies), upward buoyancy, light damping.
+  // Particle velocity is in world space, so "up" is just the normalised position vector.
+  function turbulence(amount, rise, damp) {
+    return function (p, dt) {
+      if (p.__s === undefined) p.__s = Math.random() * 6.283;
+      const t = p.age * 2.4 + p.__s;
+      const v = p.velocity, pos = p.position;
+      v.x += (Math.sin(t * 1.3) + 0.5 * Math.sin(t * 2.7 + 1.7)) * amount * dt;
+      v.y += (Math.sin(t * 1.1 + 2.1) + 0.5 * Math.sin(t * 3.1 + 0.4)) * amount * dt;
+      v.z += (Math.sin(t * 1.7 + 4.2) + 0.5 * Math.sin(t * 2.3 + 3.3)) * amount * dt;
+      if (rise) {
+        const l = Math.sqrt(pos.x * pos.x + pos.y * pos.y + pos.z * pos.z) || 1;
+        v.x += pos.x / l * rise * dt; v.y += pos.y / l * rise * dt; v.z += pos.z / l * rise * dt;
+      }
+      if (damp) { const k = Math.max(0, 1 - damp * dt); v.x *= k; v.y *= k; v.z *= k; }
+    };
+  }
+
+  // Fire from nose to tail + around the cockpit.
+  // Compressed: one wide emitter per layer spans the WHOLE fuselage (4 particle systems instead
+  // of ~18). Particles rise (never sideways), with turbulence so it billows and flickers.
   function startFire() {
     if (typeof Cesium === 'undefined') return;
     try {
-      const C = Cesium.Color;
+      const C = Cesium.Color, V = Cesium.Cartesian3;
       const g = S.crashGeom || crashGeometry();
-      // offsets are in aircraft-local coords; poseMatrix() orients them with the aircraft
-      const at = (x, y, z) => Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3(x, y, z));
-
-      const sc = Q.size, rt = Q.rate;
-      const flame = (m, rate, big) => addSystem({
-        follow: true,
-        emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(32)),
-        emitterModelMatrix: m, emissionRate: rate * rt,
-        startColor: new C(1, 0.55, 0.1, 1), endColor: new C(0.8, 0.1, 0, 0),
-        startScale: 1.2, endScale: 2.8,
-        minimumParticleLife: 0.9, maximumParticleLife: 2.0,
-        minimumSpeed: 3, maximumSpeed: 8,
-        minSize: (big ? 6 : 4.5) * sc, maxSize: (big ? 10 : 8) * sc
-      });
-      const core = (m, rate) => addSystem({
-        follow: true,
-        emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(20)),
-        emitterModelMatrix: m, emissionRate: rate * rt,
-        startColor: new C(1, 0.92, 0.55, 1), endColor: new C(1, 0.4, 0, 0),
-        startScale: 1, endScale: 1.8,
-        minimumParticleLife: 0.5, maximumParticleLife: 1.2,
-        minimumSpeed: 2, maximumSpeed: 6, minSize: 3 * sc, maxSize: 6 * sc
-      });
-      const smoke = (m, rate) => addSystem({
-        follow: true,
-        emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(20)),
-        emitterModelMatrix: m, emissionRate: rate * rt,
-        startColor: new C(0.1, 0.1, 0.1, 0.85), endColor: new C(0.3, 0.3, 0.3, 0),
-        startScale: 1, endScale: 4.5,
-        minimumParticleLife: 5, maximumParticleLife: 9,
-        minimumSpeed: 6, maximumSpeed: 12, minSize: 8 * sc, maxSize: 16 * sc
-      });
-
-      // evenly spaced stations from tail to nose (count set by quality)
       const total = g.noseY - g.tailY;
-      const n = Q.stations;
-      for (let i = 0; i < n; i++) {
-        const y = g.tailY + (i / (n - 1)) * total;
-        const x = (i % 2 ? 0.9 : -0.9);
-        flame(at(x, y, 0.9), 34, false);
-        if (i % 2 === 0) core(at(-x * 0.5, y, 1.1), 20);
-        if (i % 3 === 0) smoke(at(0, y, 3), 20);
+      const cy = (g.noseY + g.tailY) / 2;
+      const at = (x, y, z) => Cesium.Matrix4.fromTranslation(new V(x, y, z));
+      const box = (w, l, h, lat) => upEmitter(w, l, h, lat === undefined ? 0.3 : lat);
+
+      S.perfScale = 1;
+      const sc = Q.size, rt = Q.rate * CFG.thickness, OP = CFG.fireOpacity;
+
+      // flames: taper as they rise, strong flicker
+      const flame = (emitter, m, rate, minS, maxS) => addSystem({
+        follow: true, emitter, emitterModelMatrix: m, emissionRate: rate * rt,
+        startColor: new C(1, 0.6, 0.1, OP), endColor: new C(0.85, 0.12, 0, OP * 0.7),
+        startScale: 1.1, endScale: 0.45,
+        minimumParticleLife: 0.7, maximumParticleLife: 1.5,
+        minimumSpeed: 4, maximumSpeed: 9, minSize: minS * sc, maxSize: maxS * sc,
+        updateCallback: turbulence(7, 4, 0.6)
+      });
+      // hot yellow-white core
+      const core = (emitter, m, rate) => addSystem({
+        follow: true, emitter, emitterModelMatrix: m, emissionRate: rate * rt,
+        startColor: new C(1, 0.95, 0.65, OP), endColor: new C(1, 0.5, 0.03, OP * 0.7),
+        startScale: 1, endScale: 0.5,
+        minimumParticleLife: 0.45, maximumParticleLife: 1.0,
+        minimumSpeed: 3, maximumSpeed: 7, minSize: 3.5 * sc, maxSize: 6.5 * sc,
+        updateCallback: turbulence(6, 3, 0.7)
+      });
+      // smoke: starts fire-lit dark brown, ends charcoal grey; narrow column, accelerates upward
+      const smoke = (emitter, m, rate) => addSystem({
+        follow: true, emitter, emitterModelMatrix: m, emissionRate: rate * rt,
+        startColor: new C(0.14, 0.08, 0.045, OP), endColor: new C(0.17, 0.165, 0.16, OP * 0.85),
+        startScale: 1, endScale: 2.2,
+        minimumParticleLife: 6, maximumParticleLife: 11,
+        minimumSpeed: 4, maximumSpeed: 8, minSize: 4 * sc, maxSize: 8 * sc,
+        updateCallback: turbulence(1.8, 1.2, 0.18)
+      });
+
+      // whole fuselage, tail to nose
+      flame(box(2.8, total, 1.2, 0.35), at(0, cy, 0.9), 130, 5, 9);
+      core(box(1.8, total * 0.85, 1.0, 0.25), at(0, cy, 1.1), 50);
+      smoke(box(1.8, total * 0.55, 1.0, 0.04), at(0, cy, 2.5), 26);
+
+      // fire across both wings (swept back on larger aircraft)
+      {
+        const half = g.wingHalf;
+        const chord = Math.max(2.5, Math.min(8, half * 0.38));
+        const sweep = total > 22 ? 0.22 : 0;
+        const wz = Math.max(-1.5, Math.min(3, g.wingZ)) + 0.5;
+        const wr = Math.min(110, 25 + half * 2.6);
+        [-1, 1].forEach(side => {
+          flame(box(half * 0.95, chord, 0.8, 0.35),
+                at(side * half * 0.5, g.wingY - sweep * half * 0.5, wz), wr * 0.55, 5, 9);
+        });
+        core(box(half * 1.8, chord * 0.7, 0.6, 0.25),
+             at(0, g.wingY - sweep * half * 0.35, wz + 0.1), wr * 0.45);
       }
 
-      // flames around the cockpit so you can see them from inside
+      // extra-dense flames around the cockpit so you can see them from inside
       if (g.cockpit) {
-        const [cx, cy, cz] = g.cockpit;
-        const z = Math.max(0.5, Math.min(5, cz));
-        [[-1.1, 0.8], [1.1, 0.8], [0, -1.6], [0, 2.0], [-1.1, -0.9], [1.1, -0.9]]
-          .slice(0, Q.cockpit).forEach(o => flame(at(cx + o[0], cy + o[1], z - 0.2), 40, true));
-        core(at(cx, cy, z), 24);
+        const z = Math.max(0.5, Math.min(5, g.cockpit[2]));
+        flame(box(2.8, 3.6, 1.2, 0.3), at(g.cockpit[0], g.cockpit[1], z - 0.2), 70, 6, 11);
       } else {
-        for (let k = 0; k < Q.cockpit; k++) {
-          const y = g.noseY - (k / Math.max(1, Q.cockpit - 1)) * (total * 0.35);
-          flame(at(k % 2 ? 1 : -1, y, 1.4), 40, true);
-        }
+        flame(box(2.8, total * 0.34, 1.2, 0.3), at(0, g.noseY - total * 0.17, 1.4), 70, 6, 11);
       }
       hookFollow();
 
@@ -581,11 +660,45 @@
       if (CFG.fireSeconds > 0) {
         clearTimeout(S.fireTimer);
         S.fireTimer = setTimeout(() => {
-          S.fxFollow.forEach(ps => { try { ps.emissionRate = 0; } catch (e) {} });
+          S.fxFollow.forEach(ps => { try { ps.emissionRate = 0; ps.__base = 0; } catch (e) {} });
           setTimeout(() => { if (wrecked()) { removeSystems(S.fx.slice()); S.fxFollow = []; } }, 12000);
         }, CFG.fireSeconds * 1000);
       }
     } catch (e) { console.warn('[Crash Physics] fire failed', e); }
+  }
+
+  /* adaptive density: back off when FPS drops, and thin out / hide when the wreck is far away */
+  function applyFxScale() {
+    if (!S.fxFollow.length) return;
+    let near = 1;
+    try {
+      const cam = getScene().camera.positionWC;
+      const c = Cesium.Matrix4.getTranslation(poseMatrix(), new Cesium.Cartesian3());
+      const d = Cesium.Cartesian3.distance(cam, c);
+      near = d < 1500 ? 1 : d > 6000 ? 0 : 1 - (d - 1500) / 4500;
+    } catch (e) {}
+    const k = S.perfScale * near;
+    S.fxFollow.forEach(ps => {
+      if (ps.__kind || ps.__base === undefined) return;      // scrape effects manage themselves
+      try { ps.emissionRate = ps.__base * k; ps.show = k > 0.03; } catch (e) {}
+    });
+  }
+
+  let pwLast = 0, pwEma = 16.7, pwBest = 1e9, pwCheck = 0;
+  function perfWatch() {
+    if (!CFG.adaptive || !S.fxFollow.length) { pwLast = 0; return; }
+    const now = performance.now();
+    if (pwLast) {
+      const dt = now - pwLast;
+      if (dt < 250) { pwEma = pwEma * 0.95 + dt * 0.05; pwBest = Math.min(pwBest, pwEma); }
+    }
+    pwLast = now;
+    if (now - pwCheck > 1000) {
+      pwCheck = now;
+      if (pwEma > Math.max(30, pwBest * 2)) S.perfScale = Math.max(0.4, S.perfScale * 0.9);
+      else if (pwEma < 24) S.perfScale = Math.min(1, S.perfScale * 1.05 + 0.01);
+      applyFxScale();
+    }
   }
 
   function removeSystems(list) {
@@ -709,6 +822,7 @@
   }
 
   function clearFire() {
+    S.perfScale = 1;
     clearTimeout(S.fireTimer);
     const scene = getScene();
     S.fx.forEach(ps => { try { scene && scene.primitives.remove(ps); } catch (e) {} });
@@ -912,6 +1026,7 @@
   function freezeLoop() {
     freezeStep();
     if (S.followViaRaf) updateFollow();
+    perfWatch();
     requestAnimationFrame(freezeLoop);
   }
 
@@ -1225,7 +1340,7 @@
       console.log('[Crash Physics debug]', info);
       return info;
     };
-    console.log('[GeoFS Crash Physics] v2.11.0 loaded');
+    console.log('[GeoFS Crash Physics] v2.16.0 loaded');
   }
 
   const wait = setInterval(() => {
