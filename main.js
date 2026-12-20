@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Realistic Crash Physics
 // @namespace    https://geo-fs.com/
-// @version      2.9.1
+// @version      2.9.2
 // @description  Impact detection, heavy damage, wreck freezes on impact, charred fuselage, fuselage-wide fire + smoke, Repair Aircraft button.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -973,13 +973,24 @@
   }
   const inPlayback = () => { const r = recorder(); return !!(r && r.playing); };
 
-  // GeoFS record time: playback position while replaying, newest record while flying
+  // GeoFS record time. During playback liveRecord holds the record currently being shown
+  // (interpolated), so liveRecord.time is the exact replay position; while flying it is the
+  // newest record. Falls back to the tape if liveRecord isn't available.
   function tapeNow() {
     const r = recorder();
-    if (!r || !r.tape || !r.tape.length) return null;
-    let i = r.playing ? Math.floor(Number(r.currentStep) || 0) : r.tape.length - 1;
-    i = Math.max(0, Math.min(r.tape.length - 1, i));
-    return r.tape[i] ? r.tape[i].time : null;
+    if (!r) return null;
+    const tape = r.tape;
+    const lr = r.liveRecord;
+    const lastT = tape && tape.length ? tape[tape.length - 1].time : null;
+
+    if (lr && typeof lr.time === 'number' && isFinite(lr.time)) {
+      if (r.playing) return lr.time;
+      return lastT !== null ? Math.max(lr.time, lastT) : lr.time;
+    }
+    if (!tape || !tape.length) return null;
+    let i = r.playing ? Math.floor(Number(r.currentStep) || 0) : tape.length - 1;
+    i = Math.max(0, Math.min(tape.length - 1, i));
+    return tape[i] ? tape[i].time : null;
   }
 
   function tapeSpacing() {
@@ -988,9 +999,11 @@
   }
 
   function logEvent(type) {
+    let pos = null;
+    try { const l = geofs.aircraft.instance.llaLocation; pos = [l[0], l[1], l[2]]; } catch (e) {}
     const t = tapeNow();
-    if (t === null) return;
-    S.events.push({ t, type });
+    S.events.push({ t, type, pos });
+    console.log('[Crash Physics] logged', type, 'at record time', t);
   }
 
   function trackTape() {          // live flying only: keep the log tidy and in step with the tape
@@ -999,7 +1012,7 @@
     const first = r.tape[0].time, last = r.tape[r.tape.length - 1].time;
     if (S.lastTapeEnd !== null && last < S.lastTapeEnd) S.events = [];   // tape was cleared
     S.lastTapeEnd = last;
-    while (S.events.length > 1 && S.events[1].t <= first) S.events.shift();  // scrolled off the tape
+    while (S.events.length > 1 && S.events[1].t !== null && S.events[1].t <= first) S.events.shift();  // scrolled off the tape
   }
 
   function clearVisuals() {
@@ -1016,23 +1029,44 @@
     else explode();
   }
 
+  function distToPos(pos) {
+    try {
+      const l = geofs.aircraft.instance.llaLocation;
+      const dN = (l[0] - pos[0]) * 111000;
+      const dE = (l[1] - pos[1]) * 111000 * Math.cos(l[0] * Math.PI / 180);
+      const dU = l[2] - pos[2];
+      return Math.sqrt(dN * dN + dE * dE + dU * dU);
+    } catch (e) { return Infinity; }
+  }
+
   function replaySync() {
     const T = tapeNow();
-    if (T === null) return;
-    let ev = null;
-    for (const e of S.events) { if (e.t <= T) ev = e; else break; }
-    const want = !!ev && ev.type === 'crash';
+    const timed = S.events.filter(e => e.t !== null && e.t !== undefined);
 
-    if (want && !S.replayCrashed) {
-      const quiet = (T - ev.t) > 30 * tapeSpacing();
-      replayShowCrash(quiet);
-    } else if (!want && S.replayCrashed) {
-      S.replayCrashed = false;
-      clearVisuals();                       // the logged repair: automatic
+    if (T !== null && timed.length) {
+      let ev = null;
+      for (const e of timed) { if (e.t <= T) ev = e; else break; }
+      const want = !!ev && ev.type === 'crash';
+
+      if (want && !S.replayCrashed) {
+        replayShowCrash((T - ev.t) > 30 * tapeSpacing());
+      } else if (!want && S.replayCrashed) {
+        S.replayCrashed = false;
+        clearVisuals();                     // the logged repair: automatic
+      }
+      return;
     }
+
+    // fallback (no usable recorder clock): trigger on reaching the crash location
+    const crash = [...S.events].reverse().find(e => e.type === 'crash' && e.pos);
+    if (!crash) return;
+    const d = distToPos(crash.pos);
+    if (!S.replayCrashed && d < 40) replayShowCrash(false);
+    else if (S.replayCrashed && d > 400) { S.replayCrashed = false; clearVisuals(); }
   }
 
   function replayTransition(pb) {
+    console.log('[Crash Physics] replay', pb ? 'started' : 'ended', '| events logged:', S.events.length);
     S.inReplay = pb;
     try { S.lastAircraft = geofs.aircraft.instance; } catch (e) {}
     S.lastPos = null;                       // don't treat the jump in/out of replay as a teleport
@@ -1131,7 +1165,7 @@
       console.log('[Crash Physics debug]', info);
       return info;
     };
-    console.log('[GeoFS Crash Physics] v2.9.1 loaded');
+    console.log('[GeoFS Crash Physics] v2.9.2 loaded');
   }
 
   const wait = setInterval(() => {
