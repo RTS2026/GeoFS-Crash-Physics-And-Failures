@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Realistic Crash Physics
 // @namespace    https://geo-fs.com/
-// @version      2.10.0
+// @version      2.10.1
 // @description  Impact detection, heavy damage, wreck freezes on impact, charred fuselage, fuselage-wide fire + smoke, Repair Aircraft button.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -1090,29 +1090,25 @@
     }
   }
 
-  // text that identifies the current vehicle (id, name, type ...)
+  // The vehicle's display NAME only (not paths/categories, which can contain stray words and
+  // wrongly disable crash physics on real aircraft).
   function vehicleLabel(ac) {
-    const parts = [];
-    const push = v => { if (typeof v === 'string' || typeof v === 'number') parts.push(String(v)); };
-    try { push(ac.id); push(ac.name); } catch (e) {}
-    try {
-      const r = ac.aircraftRecord;
-      if (r) { push(r.id); push(r.name); push(r.fullName); push(r.type); push(r.category); push(r.path); }
-    } catch (e) {}
-    try {
-      const d = ac.definition;
-      if (d) { push(d.name); push(d.type); push(d.category); }
-    } catch (e) {}
-    return parts.join(' | ').toLowerCase();
+    const names = [];
+    const push = v => { if (typeof v === 'string' && v.trim()) names.push(v.trim()); };
+    try { if (ac.aircraftRecord) push(ac.aircraftRecord.name); } catch (e) {}
+    try { if (ac.definition) push(ac.definition.name); } catch (e) {}
+    try { push(ac.name); } catch (e) {}
+    return Array.from(new Set(names)).join(' | ').toLowerCase();
   }
 
   function isExcluded(ac) {
     if (S.excludeFor === ac) return S.excludeResult;
     const label = vehicleLabel(ac);
     S.excludeFor = ac;
-    S.excludeResult = CFG.excludeRegex.test(label);
     S.excludeLabel = label;
-    console.log('[Crash Physics]', S.excludeResult ? 'DISABLED for non-aircraft:' : 'active for:', label);
+    S.excludeResult = !!label && CFG.excludeRegex.test(label);
+    console.log('[Crash Physics]', S.excludeResult ? 'DISABLED for non-aircraft:' : 'active for:', label || '(unnamed)');
+    if (S.excludeResult) toast('Crash physics off for: ' + label, '#888', 3000);
     return S.excludeResult;
   }
 
@@ -1211,7 +1207,7 @@
       console.log('[Crash Physics debug]', info);
       return info;
     };
-    console.log('[GeoFS Crash Physics] v2.10.0 loaded');
+    console.log('[GeoFS Crash Physics] v2.10.1 loaded');
   }
 
   const wait = setInterval(() => {
