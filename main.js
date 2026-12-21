@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Realistic Crash Physics
 // @namespace    https://geo-fs.com/
-// @version      2.16.0
+// @version      3.1.0
 // @description  Impact detection, heavy damage, wreck freezes on impact, charred fuselage, fuselage-wide fire + smoke, Repair Aircraft button.
 // @match        https://www.geo-fs.com/geofs.php*
 // @match        https://geo-fs.com/geofs.php*
@@ -24,8 +24,8 @@
     crashVS: 13.0,              // m/s  destroyed (~2550 fpm) - only "crazy hard" crashes
     wheelsLandingMaxDamage: 0.9,// a hard landing on the wheels alone can never total the aircraft
     crashDecelG: 5.0,           // g of sudden deceleration -> crash
-    maxBankAtContact: 25,       // deg
-    maxPitchDownAtContact: 12,  // deg
+    maxBankAtContact: 30,       // deg
+    maxPitchDownAtContact: 15,  // deg
     maxPitchUpAtContact: 16,    // deg
     minSpeedForWingStrike: 40,  // kt
     gearUpScrapeSpeed: 40,      // kt
@@ -36,9 +36,8 @@
     // crash physics is switched OFF for anything that is not an aircraft (matched against the
     // vehicle's id / name / type, case-insensitive). Add words here to exclude more.
     excludeRegex: /wing\s*-?suit|skydiv|parachutist|\bhuman\b|\bperson\b|\bpedestrian\b|\bcar\b|\btruck\b|\bbus\b|\bvan\b|\btractor\b|\bmotorc|\bbike\b|\bbicycle\b|\bsegway\b|\btank\b|\btrain\b|\blocomotive\b|\bboat\b|\bship\b|\byacht\b|\bferry\b|\bjet\s*ski\b|\bhovercraft\b|\brover\b|\bgolf\s*cart\b|\bsubmarine\b|\bcarrier\s*vehicle\b/i,
-    fireOpacity: 0.913,         // fire + smoke opacity (0..1) - high = you can't see through it
-    thickness: 1.6,             // extra fire/smoke density multiplier (raise for even thicker, costs FPS)
-    adaptive: true,             // auto-scale fire density to keep your FPS up (and cull when far away)
+    fireOpacity: 0.913,         // fire + smoke opacity (0..1): high = you can't see through it
+    thickness: 1.6,             // fire/smoke density multiplier (lower it if you ever lag)
     quality: 'low',             // 'low' | 'medium' | 'high'  (lower = less lag)
     fireSeconds: 75             // fire stops emitting after this long (0 = burn until repaired)
   };
@@ -89,7 +88,12 @@
     excludeFor: null,
     excludeResult: false,
     excludeLabel: '',
-    perfScale: 1
+    failEng: {},           // engine name -> { idx, fx: [] }
+    failGear: {},          // gear group key -> { hide, center }
+    failSaved: [],         // original values to restore {tag,obj,key,val}
+    failInfo: null,
+    failGearCenter: null,
+    renderHooked: false
   };
 
   const KT_TO_MS = 0.514444;
@@ -189,6 +193,7 @@
 
     document.body.appendChild(toastEl);
     document.body.appendChild(repairBtn);
+    buildFailuresUI();
   }
 
   function toast(msg, color, ms) {
@@ -375,34 +380,13 @@
     } catch (e) {}
 
     // 2) length estimate from the 3D model's bounding sphere (covers whole airframe)
-    let boundR = 0;
     try {
       const models = scanModels(ac.object3d || ac, 5);
       models.forEach(m => {
         const r = m.boundingSphere && m.boundingSphere.radius;
-        if (r && isFinite(r)) { L = Math.max(L, r * 1.8); boundR = Math.max(boundR, r); }
+        if (r && isFinite(r)) L = Math.max(L, r * 1.8);
       });
     } catch (e) {}
-
-    // 2b) wings: half-span, position along the fuselage and height, from the wing/aileron/flap parts
-    let wingHalf = 0, wingY = 0, wingZ = 0;
-    try {
-      const parts = ac.definition.parts;
-      if (Array.isArray(parts)) {
-        const xs = [], ys = [], zs = [];
-        parts.forEach(pt => {
-          if (pt && /wing|aileron|flap|slat|spoiler/i.test(pt.name || '') && Array.isArray(pt.position)) {
-            xs.push(Math.abs(pt.position[0])); ys.push(pt.position[1]); zs.push(pt.position[2]);
-          }
-        });
-        const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
-        if (xs.length && Math.max(...xs) > 1.5) {
-          wingHalf = Math.max(...xs) * 1.2;
-          wingY = avg(ys); wingZ = avg(zs);
-        }
-      }
-    } catch (e) {}
-    if (!wingHalf) wingHalf = boundR ? boundR * 0.9 : L * 0.45;   // fallback: from model size
 
     // 3) cockpit camera position (aircraft-local: x right, y forward, z up)
     try {
@@ -417,9 +401,7 @@
     let noseY = L / 2;
     if (cockpit) noseY = Math.max(noseY, cockpit[1] + 2.5);
     const tailY = Math.min(-L / 2, noseY - L);
-    wingHalf = Math.max(3, Math.min(45, wingHalf));
-    wingY = Math.max(tailY, Math.min(noseY, wingY));
-    return { L, h: headingRad(), noseY, tailY, cockpit, wingHalf, wingY, wingZ };
+    return { L, h: headingRad(), noseY, tailY, cockpit };
   }
 
   // Matrix that maps aircraft-local coords (x right, y forward, z up) to world,
@@ -453,13 +435,19 @@
     return Cesium.Matrix4.multiply(fxMatrix(), local, new Cesium.Matrix4());
   }
 
-  // Cesium culls a particle system when its (inaccurate) bounding volume leaves the view, which
-  // made the fire blink in and out as the camera turned. Switch that culling off for our systems.
+  // Cesium hides a particle system as soon as its bounding volume leaves the view or is judged
+  // occluded. That volume ignores sprite size, so with big sprites the fire vanished at most
+  // camera angles. Switch frustum/occlusion culling off for every effect we create.
   function disableCulling() {
     S.fx.forEach(ps => {
       try {
         const bc = ps._billboardCollection;
-        if (bc && bc._colorCommands) bc._colorCommands.forEach(c => { c.cull = false; });
+        if (!bc) return;
+        Object.keys(bc).forEach(k => {
+          if (/ommands$/.test(k) && Array.isArray(bc[k])) {
+            bc[k].forEach(c => { if (c) c.cull = false; });
+          }
+        });
       } catch (e) {}
     });
   }
@@ -488,18 +476,6 @@
     S.followHooked = true;
   }
 
-  // Emits from a random point inside a w x l x h box, moving straight up (+z).
-  // `lat` = sideways jitter (0 = perfectly vertical). Cesium accepts any object with emit().
-  function upEmitter(w, l, h, lat) {
-    const V = Cesium.Cartesian3;
-    return {
-      emit(particle) {
-        particle.position = new V((Math.random() - 0.5) * w, (Math.random() - 0.5) * l, (Math.random() - 0.5) * h);
-        particle.velocity = new V((Math.random() - 0.5) * lat, (Math.random() - 0.5) * lat, 1);
-      }
-    };
-  }
-
   function addSystem(opts) {
     const scene = getScene();
     if (!scene) return null;
@@ -514,9 +490,7 @@
     opts.maximumImageSize = sz(opts.maxSize);
     delete opts.minSize; delete opts.maxSize;
     if (hasMeters) opts.sizeInMeters = true;
-    const base = opts.emissionRate || 0;
     const ps = new Cesium.ParticleSystem(opts);
-    ps.__base = base;
     scene.primitives.add(ps);
     S.fx.push(ps);
     if (follow) S.fxFollow.push(ps);
@@ -550,12 +524,12 @@
         minimumSpeed: 20, maximumSpeed: 60, minSize: 0.8, maxSize: 2
       });
       addSystem({   // black smoke puff
-        emitter: upEmitter(R * 1.6, R * 1.6, R, 0.5), emissionRate: 0, bursts: burst(60),
+        emitter: new Cesium.SphereEmitter(R), emissionRate: 0, bursts: burst(60),
         loop: false, lifetime: 1,
         startColor: new C(0.06, 0.05, 0.05, OP), endColor: new C(0.18, 0.17, 0.16, OP * 0.65),
         startScale: 1, endScale: 5,
         minimumParticleLife: 3, maximumParticleLife: 6,
-        minimumSpeed: 5, maximumSpeed: 16, minSize: 18, maxSize: 30
+        minimumSpeed: 4, maximumSpeed: 15, minSize: 18, maxSize: 30
       });
       // one-shot blast systems are finished after a few seconds; remove them
       const blast = S.fx.slice();
@@ -565,94 +539,69 @@
     setTimeout(() => { if (wrecked()) startFire(); }, 300);
   }
 
-  // Per-particle turbulence: wobbling lateral forces (flicker / eddies), upward buoyancy, light damping.
-  // Particle velocity is in world space, so "up" is just the normalised position vector.
-  function turbulence(amount, rise, damp) {
-    return function (p, dt) {
-      if (p.__s === undefined) p.__s = Math.random() * 6.283;
-      const t = p.age * 2.4 + p.__s;
-      const v = p.velocity, pos = p.position;
-      v.x += (Math.sin(t * 1.3) + 0.5 * Math.sin(t * 2.7 + 1.7)) * amount * dt;
-      v.y += (Math.sin(t * 1.1 + 2.1) + 0.5 * Math.sin(t * 3.1 + 0.4)) * amount * dt;
-      v.z += (Math.sin(t * 1.7 + 4.2) + 0.5 * Math.sin(t * 2.3 + 3.3)) * amount * dt;
-      if (rise) {
-        const l = Math.sqrt(pos.x * pos.x + pos.y * pos.y + pos.z * pos.z) || 1;
-        v.x += pos.x / l * rise * dt; v.y += pos.y / l * rise * dt; v.z += pos.z / l * rise * dt;
-      }
-      if (damp) { const k = Math.max(0, 1 - damp * dt); v.x *= k; v.y *= k; v.z *= k; }
-    };
-  }
-
-  // Fire from nose to tail + around the cockpit.
-  // Compressed: one wide emitter per layer spans the WHOLE fuselage (4 particle systems instead
-  // of ~18). Particles rise (never sideways), with turbulence so it billows and flickers.
+  // Fire from nose to tail, plus flames wrapped around the cockpit
   function startFire() {
     if (typeof Cesium === 'undefined') return;
     try {
-      const C = Cesium.Color, V = Cesium.Cartesian3;
+      const C = Cesium.Color;
       const g = S.crashGeom || crashGeometry();
-      const total = g.noseY - g.tailY;
-      const cy = (g.noseY + g.tailY) / 2;
-      const at = (x, y, z) => Cesium.Matrix4.fromTranslation(new V(x, y, z));
-      const box = (w, l, h, lat) => upEmitter(w, l, h, lat === undefined ? 0.3 : lat);
 
-      S.perfScale = 1;
+      // offsets are in aircraft-local coords; poseMatrix() orients them with the aircraft
+      const at = (x, y, z) => Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3(x, y, z));
+
       const sc = Q.size, rt = Q.rate * CFG.thickness, OP = CFG.fireOpacity;
-
-      // flames: taper as they rise, strong flicker
-      const flame = (emitter, m, rate, minS, maxS) => addSystem({
-        follow: true, emitter, emitterModelMatrix: m, emissionRate: rate * rt,
-        startColor: new C(1, 0.6, 0.1, OP), endColor: new C(0.85, 0.12, 0, OP * 0.7),
-        startScale: 1.1, endScale: 0.45,
-        minimumParticleLife: 0.7, maximumParticleLife: 1.5,
-        minimumSpeed: 4, maximumSpeed: 9, minSize: minS * sc, maxSize: maxS * sc,
-        updateCallback: turbulence(7, 4, 0.6)
+      const flame = (m, rate, big) => addSystem({
+        follow: true,
+        emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(32)),
+        emitterModelMatrix: m, emissionRate: rate * rt,
+        startColor: new C(1, 0.55, 0.1, OP), endColor: new C(0.8, 0.14, 0, OP * 0.8),
+        startScale: 1.2, endScale: 2.8,
+        minimumParticleLife: 0.9, maximumParticleLife: 2.0,
+        minimumSpeed: 3, maximumSpeed: 8,
+        minSize: (big ? 9 : 7) * sc, maxSize: (big ? 15 : 12) * sc
       });
-      // hot yellow-white core
-      const core = (emitter, m, rate) => addSystem({
-        follow: true, emitter, emitterModelMatrix: m, emissionRate: rate * rt,
-        startColor: new C(1, 0.95, 0.65, OP), endColor: new C(1, 0.5, 0.03, OP * 0.7),
-        startScale: 1, endScale: 0.5,
-        minimumParticleLife: 0.45, maximumParticleLife: 1.0,
-        minimumSpeed: 3, maximumSpeed: 7, minSize: 3.5 * sc, maxSize: 6.5 * sc,
-        updateCallback: turbulence(6, 3, 0.7)
+      const core = (m, rate) => addSystem({
+        follow: true,
+        emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(20)),
+        emitterModelMatrix: m, emissionRate: rate * rt,
+        startColor: new C(1, 0.93, 0.6, OP), endColor: new C(1, 0.5, 0.03, OP * 0.8),
+        startScale: 1, endScale: 1.8,
+        minimumParticleLife: 0.5, maximumParticleLife: 1.2,
+        minimumSpeed: 2, maximumSpeed: 6, minSize: 4.5 * sc, maxSize: 9 * sc
       });
-      // smoke: starts fire-lit dark brown, ends charcoal grey; narrow column, accelerates upward
-      const smoke = (emitter, m, rate) => addSystem({
-        follow: true, emitter, emitterModelMatrix: m, emissionRate: rate * rt,
-        startColor: new C(0.14, 0.08, 0.045, OP), endColor: new C(0.17, 0.165, 0.16, OP * 0.85),
-        startScale: 1, endScale: 2.2,
+      const smoke = (m, rate) => addSystem({
+        follow: true,
+        emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(20)),
+        emitterModelMatrix: m, emissionRate: rate * rt * 1.4,
+        startColor: new C(0.07, 0.065, 0.06, OP), endColor: new C(0.17, 0.16, 0.15, OP * 0.85),
+        startScale: 1, endScale: 4.5,
         minimumParticleLife: 6, maximumParticleLife: 11,
-        minimumSpeed: 4, maximumSpeed: 8, minSize: 4 * sc, maxSize: 8 * sc,
-        updateCallback: turbulence(1.8, 1.2, 0.18)
+        minimumSpeed: 6, maximumSpeed: 12, minSize: 14 * sc, maxSize: 26 * sc
       });
 
-      // whole fuselage, tail to nose
-      flame(box(2.8, total, 1.2, 0.35), at(0, cy, 0.9), 130, 5, 9);
-      core(box(1.8, total * 0.85, 1.0, 0.25), at(0, cy, 1.1), 50);
-      smoke(box(1.8, total * 0.55, 1.0, 0.04), at(0, cy, 2.5), 26);
-
-      // fire across both wings (swept back on larger aircraft)
-      {
-        const half = g.wingHalf;
-        const chord = Math.max(2.5, Math.min(8, half * 0.38));
-        const sweep = total > 22 ? 0.22 : 0;
-        const wz = Math.max(-1.5, Math.min(3, g.wingZ)) + 0.5;
-        const wr = Math.min(110, 25 + half * 2.6);
-        [-1, 1].forEach(side => {
-          flame(box(half * 0.95, chord, 0.8, 0.35),
-                at(side * half * 0.5, g.wingY - sweep * half * 0.5, wz), wr * 0.55, 5, 9);
-        });
-        core(box(half * 1.8, chord * 0.7, 0.6, 0.25),
-             at(0, g.wingY - sweep * half * 0.35, wz + 0.1), wr * 0.45);
+      // evenly spaced stations from tail to nose (count set by quality)
+      const total = g.noseY - g.tailY;
+      const n = Q.stations;
+      for (let i = 0; i < n; i++) {
+        const y = g.tailY + (i / (n - 1)) * total;
+        const x = (i % 2 ? 0.9 : -0.9);
+        flame(at(x, y, 0.9), 34, false);
+        if (i % 2 === 0) core(at(-x * 0.5, y, 1.1), 20);
+        if (i % 3 === 0) smoke(at(0, y, 3), 20);
       }
 
-      // extra-dense flames around the cockpit so you can see them from inside
+      // flames around the cockpit so you can see them from inside
       if (g.cockpit) {
-        const z = Math.max(0.5, Math.min(5, g.cockpit[2]));
-        flame(box(2.8, 3.6, 1.2, 0.3), at(g.cockpit[0], g.cockpit[1], z - 0.2), 70, 6, 11);
+        const [cx, cy, cz] = g.cockpit;
+        const z = Math.max(0.5, Math.min(5, cz));
+        [[-1.1, 0.8], [1.1, 0.8], [0, -1.6], [0, 2.0], [-1.1, -0.9], [1.1, -0.9]]
+          .slice(0, Q.cockpit).forEach(o => flame(at(cx + o[0], cy + o[1], z - 0.2), 40, true));
+        core(at(cx, cy, z), 24);
       } else {
-        flame(box(2.8, total * 0.34, 1.2, 0.3), at(0, g.noseY - total * 0.17, 1.4), 70, 6, 11);
+        for (let k = 0; k < Q.cockpit; k++) {
+          const y = g.noseY - (k / Math.max(1, Q.cockpit - 1)) * (total * 0.35);
+          flame(at(k % 2 ? 1 : -1, y, 1.4), 40, true);
+        }
       }
       hookFollow();
 
@@ -660,45 +609,11 @@
       if (CFG.fireSeconds > 0) {
         clearTimeout(S.fireTimer);
         S.fireTimer = setTimeout(() => {
-          S.fxFollow.forEach(ps => { try { ps.emissionRate = 0; ps.__base = 0; } catch (e) {} });
+          S.fxFollow.forEach(ps => { try { ps.emissionRate = 0; } catch (e) {} });
           setTimeout(() => { if (wrecked()) { removeSystems(S.fx.slice()); S.fxFollow = []; } }, 12000);
         }, CFG.fireSeconds * 1000);
       }
     } catch (e) { console.warn('[Crash Physics] fire failed', e); }
-  }
-
-  /* adaptive density: back off when FPS drops, and thin out / hide when the wreck is far away */
-  function applyFxScale() {
-    if (!S.fxFollow.length) return;
-    let near = 1;
-    try {
-      const cam = getScene().camera.positionWC;
-      const c = Cesium.Matrix4.getTranslation(poseMatrix(), new Cesium.Cartesian3());
-      const d = Cesium.Cartesian3.distance(cam, c);
-      near = d < 1500 ? 1 : d > 6000 ? 0 : 1 - (d - 1500) / 4500;
-    } catch (e) {}
-    const k = S.perfScale * near;
-    S.fxFollow.forEach(ps => {
-      if (ps.__kind || ps.__base === undefined) return;      // scrape effects manage themselves
-      try { ps.emissionRate = ps.__base * k; ps.show = k > 0.03; } catch (e) {}
-    });
-  }
-
-  let pwLast = 0, pwEma = 16.7, pwBest = 1e9, pwCheck = 0;
-  function perfWatch() {
-    if (!CFG.adaptive || !S.fxFollow.length) { pwLast = 0; return; }
-    const now = performance.now();
-    if (pwLast) {
-      const dt = now - pwLast;
-      if (dt < 250) { pwEma = pwEma * 0.95 + dt * 0.05; pwBest = Math.min(pwBest, pwEma); }
-    }
-    pwLast = now;
-    if (now - pwCheck > 1000) {
-      pwCheck = now;
-      if (pwEma > Math.max(30, pwBest * 2)) S.perfScale = Math.max(0.4, S.perfScale * 0.9);
-      else if (pwEma < 24) S.perfScale = Math.min(1, S.perfScale * 1.05 + 0.01);
-      applyFxScale();
-    }
   }
 
   function removeSystems(list) {
@@ -726,11 +641,13 @@
       const z = -Math.min(4, agl > 0.2 ? agl : 1.2);
       const n = Q.scrape;
       for (let i = 0; i < n; i++) {
-        const y = g.tailY + (0.3 + 0.4 * (n === 1 ? 0.5 : i / (n - 1))) * total;
+        let y = g.tailY + (0.3 + 0.4 * (n === 1 ? 0.5 : i / (n - 1))) * total;
+        let px = (i % 2 ? 0.7 : -0.7);
+        if (S.failGearCenter) { px = S.failGearCenter[0]; y = S.failGearCenter[1] + (i - (n - 1) / 2) * 0.8; }
         const ps = addSystem({     // sparks
           follow: true,
           emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(55)),
-          emitterModelMatrix: Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3((i % 2 ? 0.7 : -0.7), y, z)),
+          emitterModelMatrix: Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3(px, y, z)),
           emissionRate: 0,
           startColor: new C(1, 0.9, 0.5, 1), endColor: new C(1, 0.3, 0, 0),
           startScale: 1, endScale: 0.4,
@@ -742,7 +659,7 @@
       const dust = addSystem({     // grit / dust cloud
         follow: true,
         emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(40)),
-        emitterModelMatrix: Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3(0, g.tailY + 0.5 * total, z)),
+        emitterModelMatrix: Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3(S.failGearCenter ? S.failGearCenter[0] : 0, S.failGearCenter ? S.failGearCenter[1] : g.tailY + 0.5 * total, z)),
         emissionRate: 0,
         startColor: new C(0.55, 0.5, 0.45, 0.5), endColor: new C(0.6, 0.6, 0.6, 0),
         startScale: 1, endScale: 3,
@@ -793,7 +710,7 @@
 
   function updateScrape(cur) {
     const now = performance.now();
-    const on = !wrecked() && cur.ground && gearRetracted(cur.gear) && cur.kias > 8;
+    const on = !wrecked() && cur.ground && (gearRetracted(cur.gear) || gearFailedAny()) && cur.kias > 8;
 
     if (on) {
       const f = Math.min(1, Math.max(0.15, (cur.kias - 8) / 80));
@@ -822,7 +739,6 @@
   }
 
   function clearFire() {
-    S.perfScale = 1;
     clearTimeout(S.fireTimer);
     const scene = getScene();
     S.fx.forEach(ps => { try { scene && scene.primitives.remove(ps); } catch (e) {} });
@@ -935,6 +851,12 @@
       reasons.push('Belly landing');
     }
 
+    if (!gearRetracted(pre.gear) && gearFailedAny() && pre.kias > CFG.gearUpScrapeSpeed) {
+      severity += 0.12 + Math.min(0.15, pre.kias / 1000);
+      other = true;
+      reasons.push('Gear failure landing');
+    }
+
     if (pre.kias > 220 && pre.sink > 2) {
       severity += 0.9; destroyed = true;
       other = true;
@@ -1026,7 +948,8 @@
   function freezeLoop() {
     freezeStep();
     if (S.followViaRaf) updateFollow();
-    perfWatch();
+    else if (S.fx.length) disableCulling();
+    if (!S.renderHooked) applyGearHide();
     requestAnimationFrame(freezeLoop);
   }
 
@@ -1080,6 +1003,7 @@
   function resetDamage(msg) {
     if (S.crashed && !S.inReplay) logEvent('repair');
     stopScrape();
+    clearFailures();
     clearFire();
     uncharAircraft();
     S.gearDownValue = null;
@@ -1090,6 +1014,539 @@
     if (repairBtn) repairBtn.style.display = 'none';
     try { geofs.controls.brakes = 0; } catch (e) {}
     if (msg) toast(msg, '#2a2', 2500);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  FAILURES TAB
+   *    - engine failure: that engine stops producing thrust, catches fire
+   *    - landing-gear failure (nose / left / right, each separate): the gear
+   *      disappears and loses all support, so the aircraft sags and tilts onto
+   *      the side where the gear failed
+   * ------------------------------------------------------------------ */
+  let failTab = null, failPanel = null;
+
+  const defOf = ac => { const d = ac.definition; return Array.isArray(d) ? d[0] : d; };
+  const defParts = ac => { const d = defOf(ac); return d && Array.isArray(d.parts) ? d.parts : []; };
+
+  // position of a part relative to the aircraft origin (sums the parent chain)
+  function partOffset(p, map) {
+    let x = 0, y = 0, z = 0, cur = p, n = 0;
+    while (cur && n++ < 12) {
+      const pos = cur.position;
+      if (Array.isArray(pos)) { x += pos[0] || 0; y += pos[1] || 0; z += pos[2] || 0; }
+      cur = cur.parent ? map[cur.parent] : null;
+    }
+    return [x, y, z];
+  }
+
+  /* ---------- where each engine really is, depending on the aircraft ----------
+   * GeoFS engine parts often sit at the model origin (the fuselage), so for known aircraft we use
+   * their real layout instead. Positions are fractions of fuselage length L / half-span.
+   * `cls` picks the layout; the number of engines comes from the aircraft itself, so
+   * A320 -> 2 engines under the wings, A380 -> 4, MD-11 -> 3 (2 wing + 1 tail), etc.   */
+  const ENGINE_TABLE = [
+    // regex on the aircraft name                                                   layout        engines
+    { re: /a380|a-380|747|b-?747|a340|a-340|a346|a345|il-?76|c-?17|c-?5\b|galaxy|a400|an-?124/, cls: 'wingJet', n: 4 },
+    { re: /md-?11|dc-?10|l-?1011|tristar/,                                                      cls: 'tri',     n: 3 },
+    { re: /727|b-?727|tu-?154|trident/,                                                         cls: 'tri',     n: 3 },
+    { re: /md-?8\d|md-?9\d|dc-?9|crj|erj|embraer ?1[2-4]\d|learjet|citation|gulfstream|challenger|global ?\d|falcon ?\d|hawker|phenom|hondajet|vision jet|fokker|tu-?134|il-?62|yak-?4\d/, cls: 'rear', n: 2 },
+    { re: /atr|dash ?8|dhc-?[5-8]|q400|king ?air|c-?130|saab ?(340|2000)|do ?228|twin otter|pc-?12|tbm|caravan|baron|seneca|duke|c-?310/, cls: 'wingProp', n: 2 },
+    { re: /f-?(4|5|14|15|16|18|22|35)\b|f\/a-?18|hornet|tomcat|eagle|raptor|lightning|mig-?\d|su-?\d|typhoon|eurofighter|rafale|gripen|harrier|tornado|phantom|a-?10|thunderbolt|jas ?39/, cls: 'fighter', n: 2 },
+    { re: /a3[12]\d|a-?3[12]\d|a220|a-?220|a33\d|a35\d|a300|a310|73\d|b-?73\d|75\d|b-?75\d|76\d|b-?76\d|77\d|b-?77\d|78\d|b-?78\d|e1[79]\d|e2\d\d|embraer ?1[79]\d|mc-?21|c919|ssj|superjet|il-?96|an-?148|b717|717|dc-?8|comac|airbus|boeing|a2\d\d/, cls: 'wingJet', n: 2 }
+  ];
+
+  function layoutPositions(cls, n, L, half) {
+    const out = [];
+    const swept = x => 0.07 * L - 0.45 * Math.abs(x);       // engines sit ahead of / along a swept wing
+    const wingPair = (k, f0, f1, zf, yfn) => {              // k engines per side, spread between fractions of half-span
+      for (let j = 0; j < k; j++) {
+        const f = k === 1 ? f0 : f0 + (f1 - f0) * j / (k - 1);
+        const x = f * half;
+        [-x, x].forEach(xx => out.push([xx, yfn(xx), zf * L]));
+      }
+    };
+    switch (cls) {
+      case 'wingJet':
+        wingPair(Math.max(1, Math.floor(n / 2)), 0.31, 0.62, -0.035, swept);
+        if (n % 2) out.push([0, -0.42 * L, 0.10 * L]);
+        break;
+      case 'tri':
+        wingPair(Math.max(1, Math.floor((n - 1) / 2)), 0.33, 0.6, -0.035, swept);
+        out.push([0, -0.42 * L, 0.10 * L]);                  // tail-mounted centre engine
+        break;
+      case 'rear':
+        if (n === 1) out.push([0, -0.34 * L, 0.015 * L]);
+        else for (let j = 0; j < Math.floor(n / 2); j++) { const x = (0.062 + j * 0.05) * L; out.push([-x, -0.34 * L, 0.015 * L], [x, -0.34 * L, 0.015 * L]); }
+        break;
+      case 'wingProp':
+        if (n === 1) out.push([0, 0.40 * L, 0]);
+        else wingPair(Math.max(1, Math.floor(n / 2)), 0.28, 0.6, -0.01, () => 0.08 * L);
+        if (n % 2 && n > 1) out.push([0, 0.40 * L, 0]);
+        break;
+      case 'fighter':
+        if (n === 1) out.push([0, -0.30 * L, 0]);
+        else [-1, 1].forEach(sd => out.push([sd * 0.06 * L, -0.30 * L, 0]));
+        break;
+      case 'prop':
+        out.push([0, 0.40 * L, 0]);
+        break;
+      default:
+        out.push([0, -0.30 * L, 0]);
+    }
+    return out.sort((a, b) => a[0] - b[0]).slice(0, Math.max(n, 1));
+  }
+
+  // wingspan + fuselage length, estimated once per aircraft
+  function aircraftDims(ac, info) {
+    if (info.dims) return info.dims;
+    const g = crashGeometry();
+    let half = 0;
+    try {
+      const xs = [];
+      info.parts.forEach(pt => {
+        if (pt && /wing|aileron|flap|slat|spoiler/i.test(pt.name || '') && Array.isArray(pt.position)) xs.push(Math.abs(pt.position[0] || 0));
+      });
+      if (xs.length && Math.max(...xs) > 1.5) half = Math.max(...xs) * 1.2;
+    } catch (e) {}
+    if (!half) {
+      let r = 0;
+      try { scanModels(ac.object3d || ac, 5).forEach(m => { const rr = m.boundingSphere && m.boundingSphere.radius; if (rr && isFinite(rr)) r = Math.max(r, rr); }); } catch (e) {}
+      half = r ? r * 0.9 : g.L * 0.45;
+    }
+    info.dims = { L: g.L, half: Math.max(3, Math.min(45, half)) };
+    return info.dims;
+  }
+
+  // decide where each engine's fire goes (sets e.pos)
+  function assignEnginePositions(ac, info) {
+    const n = info.engines.length;
+    if (!n) return;
+    const label = vehicleLabel(ac);
+    const { L, half } = aircraftDims(ac, info);
+    const named = ENGINE_TABLE.find(r => r.re.test(label));
+    const defClustered = info.engines.every(e => Math.abs(e.off[0]) < Math.max(1.2, 0.05 * half)) &&
+                         (n > 1 || Math.hypot(info.engines[0].off[0], info.engines[0].off[1]) < 0.1 * L);
+
+    let cls = named ? named.cls : null, why = 'aircraft name';
+    if (!cls && defClustered) {                    // definition says "at the origin": fall back on engine count
+      why = 'engine count';
+      cls = n === 1 ? (L >= 22 ? 'fighter' : 'prop')
+          : n === 2 ? (L >= 20 ? 'wingJet' : 'wingProp')
+          : n === 3 ? 'tri' : 'wingJet';
+    }
+    if (cls) {
+      const pos = layoutPositions(cls, n, L, half);
+      info.engines.forEach((e, i) => { e.pos = pos[Math.min(i, pos.length - 1)]; });
+      console.log('[Crash Physics] engine layout:', cls, '(' + n + ' engines) from', why, 'for "' + label + '"',
+                  named && named.n !== n ? '| note: expected ' + named.n + ' engines' : '');
+    } else {
+      info.engines.forEach(e => { e.pos = e.off.slice(); });   // trust the aircraft definition
+      console.log('[Crash Physics] engine positions from the aircraft definition for "' + label + '"');
+    }
+    info.engines.forEach(e => { e.pos = [e.pos[0], e.pos[1], e.pos[2]]; });
+  }
+
+  // engines + gear layout of the current aircraft (cached per aircraft)
+  function failInfo(ac) {
+    if (S.failInfo && S.failInfo.ac === ac) return S.failInfo;
+    const parts = defParts(ac), map = {};
+    parts.forEach(p => { if (p && p.name) map[p.name] = p; });
+
+    // engines (idx = order in the definition, which is the order of ac.engines)
+    const engines = parts.filter(p => p && p.type === 'engine')
+      .map((p, idx) => ({ name: p.name, def: p, idx, off: partOffset(p, map) }))
+      .sort((a, b) => a.off[0] - b.off[0]);
+    engines.forEach((e, i) => {
+      const n = engines.length;
+      e.label = n === 1 ? 'Engine'
+        : n === 2 ? (i === 0 ? 'Left engine' : 'Right engine')
+        : 'Engine ' + (i + 1) + (e.off[0] < -0.5 ? ' (left)' : e.off[0] > 0.5 ? ' (right)' : ' (centre)');
+    });
+
+    // gear groups from the wheel parts
+    const wheels = parts.filter(p => p && (p.type === 'wheel' || p.type === 'pad') && p.suspension)
+      .map(p => ({ p, off: partOffset(p, map) }));
+    const gear = {};
+    if (wheels.length) {
+      const maxAbsX = Math.max(...wheels.map(w => Math.abs(w.off[0])), 0);
+      const cx = Math.max(0.4, maxAbsX * 0.15);
+      const meanY = wheels.reduce((a, w) => a + w.off[1], 0) / wheels.length;
+      const mk = (key, label, ws, test) => {
+        if (!ws.length) return;
+        const c = [ws.reduce((a, w) => a + w.off[0], 0) / ws.length, ws.reduce((a, w) => a + w.off[1], 0) / ws.length];
+        gear[key] = { key, label, wheels: ws, test, center: c };
+      };
+      const side = wheels.filter(w => Math.abs(w.off[0]) > cx);
+      const centre = wheels.filter(w => Math.abs(w.off[0]) <= cx);
+      mk('nose', 'Nose gear', centre.filter(w => w.off[1] >= meanY), o => Math.abs(o[0]) <= cx && o[1] >= meanY);
+      mk('left', 'Left main gear', side.filter(w => w.off[0] < 0), o => o[0] < -cx);
+      mk('right', 'Right main gear', side.filter(w => w.off[0] > 0), o => o[0] > cx);
+      if (side.length) mk('tail', 'Tail wheel', centre.filter(w => w.off[1] < meanY), o => Math.abs(o[0]) <= cx && o[1] < meanY);
+    }
+    S.failInfo = { ac, parts, map, engines, gear };
+    try { assignEnginePositions(ac, S.failInfo); }
+    catch (e) { engines.forEach(en => { en.pos = en.off.slice(); }); console.warn('[Crash Physics] engine layout failed', e); }
+    return S.failInfo;
+  }
+
+  function saveSet(tag, obj, key, val) {
+    if (!obj || typeof obj !== 'object' || !(key in obj)) return;
+    if (S.failSaved.some(s => s.obj === obj && s.key === key)) return;   // same object reached twice
+    S.failSaved.push({ tag, obj, key, val: obj[key] });
+    try { obj[key] = val; } catch (e) {}
+  }
+  function restoreTag(tag) {
+    S.failSaved = S.failSaved.filter(sv => {
+      if (sv.tag !== tag) return true;
+      try { sv.obj[sv.key] = sv.val; } catch (e) {}
+      return false;
+    });
+  }
+
+  /* ---------- engines ---------- */
+  function startEngineFx(e) {
+    if (typeof Cesium === 'undefined' || !S.failEng[e.name]) return;
+    try {
+      const C = Cesium.Color, OP = CFG.fireOpacity, sc = Q.size, rt = Q.rate * CFG.thickness;
+      const m = Cesium.Matrix4.fromTranslation(new Cesium.Cartesian3(e.pos[0], e.pos[1], e.pos[2] + 0.2));
+      const mk = o => { const ps = addSystem(o); if (ps) S.failEng[e.name].fx.push(ps); };
+      mk({   // flames
+        follow: true, emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(25)),
+        emitterModelMatrix: m, emissionRate: 70 * rt,
+        startColor: new C(1, 0.55, 0.1, OP), endColor: new C(0.8, 0.14, 0, OP * 0.8),
+        startScale: 1.2, endScale: 2.4, minimumParticleLife: 0.8, maximumParticleLife: 1.8,
+        minimumSpeed: 3, maximumSpeed: 8, minSize: 4 * sc, maxSize: 8 * sc
+      });
+      mk({   // hot core
+        follow: true, emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(15)),
+        emitterModelMatrix: m, emissionRate: 35 * rt,
+        startColor: new C(1, 0.93, 0.6, OP), endColor: new C(1, 0.5, 0.03, OP * 0.8),
+        startScale: 1, endScale: 1.6, minimumParticleLife: 0.5, maximumParticleLife: 1.1,
+        minimumSpeed: 2, maximumSpeed: 6, minSize: 2.5 * sc, maxSize: 5 * sc
+      });
+      mk({   // smoke trail
+        follow: true, emitter: new Cesium.ConeEmitter(Cesium.Math.toRadians(20)),
+        emitterModelMatrix: m, emissionRate: 22 * rt,
+        startColor: new C(0.07, 0.065, 0.06, OP), endColor: new C(0.17, 0.16, 0.15, OP * 0.85),
+        startScale: 1, endScale: 4, minimumParticleLife: 5, maximumParticleLife: 9,
+        minimumSpeed: 3, maximumSpeed: 8, minSize: 7 * sc, maxSize: 14 * sc
+      });
+      hookFollow();
+    } catch (err) { console.warn('[Crash Physics] engine fire failed', err); }
+  }
+
+  function engineFail(e) {
+    const ac = geofs.aircraft.instance, tag = 'eng:' + e.name;
+    if (S.failEng[e.name]) return;
+    const inst = ac.parts && ac.parts[e.name];
+    [e.def, inst, inst && inst.definition].forEach(o =>
+      ['thrust', 'afterBurnerThrust', 'reverseThrust'].forEach(k => saveSet(tag, o, k, 0)));
+    S.failEng[e.name] = { idx: e.idx, fx: [] };
+    startEngineFx(e);
+    enforceEngines();
+  }
+
+  function engineRestore(name) {
+    const f = S.failEng[name];
+    if (!f) return;
+    restoreTag('eng:' + name);
+    removeSystems(f.fx.slice());
+    delete S.failEng[name];
+  }
+
+  // keep failed engines off; if every engine has failed the aircraft can't restart any of them
+  function enforceEngines() {
+    const names = Object.keys(S.failEng);
+    if (!names.length || !ready()) return;
+    try {
+      const ac = geofs.aircraft.instance, info = failInfo(ac);
+      if (Array.isArray(ac.engines)) {
+        names.forEach(n => { const en = ac.engines[S.failEng[n].idx]; if (en) { en.on = false; if ('thrust' in en) en.thrust = 0; } });
+      }
+      if (names.length >= info.engines.length) killEngines();
+    } catch (e) {}
+  }
+
+  function rebuildFailureFx() {   // after a replay (which clears all effects)
+    if (!ready()) return;
+    try {
+      const info = failInfo(geofs.aircraft.instance);
+      info.engines.forEach(e => { if (S.failEng[e.name]) { S.failEng[e.name].fx = []; startEngineFx(e); } });
+    } catch (e) {}
+  }
+
+  /* ---------- landing gear ---------- */
+  function gearFailedAny() { return Object.keys(S.failGear).length > 0; }
+
+  // every part that makes up this gear: wheels, their struts (never the fuselage), children, linkages
+  function gearPartNames(g, info) {
+    const { parts, map, gear } = info;
+    const names = new Set(g.wheels.map(w => w.p.name));
+    const childrenOf = {};
+    parts.forEach(p => { if (p && p.parent) (childrenOf[p.parent] = childrenOf[p.parent] || []).push(p.name); });
+    const allWheels = new Set();
+    Object.keys(gear).forEach(k => gear[k].wheels.forEach(w => allWheels.add(w.p.name)));
+    const wheelDesc = (n, acc) => { (childrenOf[n] || []).forEach(c => { if (allWheels.has(c)) acc.push(c); wheelDesc(c, acc); }); return acc; };
+    const mine = new Set(names);
+
+    g.wheels.forEach(w => {   // struts above the wheel, as long as they serve only this gear
+      let cur = w.p, n = 0;
+      while (cur && cur.parent && n++ < 8) {
+        const par = map[cur.parent];
+        if (!par || par.type === 'root' || par.type === 'frame' || !par.parent) break;
+        const ws = wheelDesc(par.name, []).concat(allWheels.has(par.name) ? [par.name] : []);
+        if (ws.length && ws.every(x => mine.has(x))) names.add(par.name); else break;
+        cur = par;
+      }
+    });
+    const stack = Array.from(names);   // everything attached below them
+    while (stack.length) {
+      const n = stack.pop();
+      (childrenOf[n] || []).forEach(c => { if (!names.has(c)) { names.add(c); stack.push(c); } });
+    }
+    parts.forEach(pt => {      // separate strut / link parts on the same side
+      if (!pt || names.has(pt.name) || pt.type === 'root' || pt.type === 'frame') return;
+      if (!/gear|strut|oleo|bogie|axle|tire|tyre|wheel|brake|torque|scissor/i.test(pt.name)) return;
+      if (/door|light|lamp|hatch|bay/i.test(pt.name)) return;
+      if (g.test(partOffset(pt, map))) names.add(pt.name);
+    });
+    return Array.from(names);
+  }
+
+  // look up (once) the 3D nodes/models to hide for these parts
+  function buildHideList(names, info) {
+    const ac = geofs.aircraft.instance;
+    const h = { models: [], nodes: [], o3d: [] };
+    try {
+      const rootPart = info.parts.find(p => p && p.type === 'root') || info.parts.find(p => p && !p.parent);
+      const rootModels = new Set();
+      const ri = rootPart && ac.parts && ac.parts[rootPart.name];
+      if (ri && ri.object3d) scanModels(ri.object3d, 4).forEach(m => rootModels.add(m));
+      let mainModels = Array.from(rootModels);
+      if (!mainModels.length) {   // fall back to the biggest model on the aircraft
+        const all = scanModels(ac.object3d || ac, 4);
+        all.sort((a, b) => ((b.boundingSphere && b.boundingSphere.radius) || 0) - ((a.boundingSphere && a.boundingSphere.radius) || 0));
+        mainModels = all.slice(0, 1);
+        mainModels.forEach(m => rootModels.add(m));
+      }
+      names.forEach(n => {
+        const def = info.map[n], inst = ac.parts && ac.parts[n];
+        if (inst && inst.object3d) {
+          h.o3d.push(inst.object3d);
+          scanModels(inst.object3d, 3).forEach(m => { if (!rootModels.has(m)) h.models.push(m); });
+        }
+        if (def && def.node) {
+          mainModels.forEach(m => {
+            try { const nd = typeof m.getNode === 'function' ? m.getNode(def.node) : null; if (nd) h.nodes.push(nd); } catch (e) {}
+          });
+        }
+      });
+    } catch (e) { console.warn('[Crash Physics] gear hide lookup failed', e); }
+    return h;
+  }
+
+  function setGearVisible(v) {
+    Object.keys(S.failGear).forEach(k => {
+      const h = S.failGear[k].hide;
+      if (!h) return;
+      h.models.forEach(m => { try { m.show = v; } catch (e) {} });
+      h.nodes.forEach(n => { try { n.show = v; } catch (e) {} });
+      h.o3d.forEach(o => { try { if (typeof o.setVisibility === 'function') o.setVisibility(v); } catch (e) {} });
+    });
+  }
+
+  // runs every frame after GeoFS has animated the gear, so our "hidden" always wins
+  function applyGearHide() {
+    if (S.inReplay || !Object.keys(S.failGear).length) return;
+    setGearVisible(false);
+  }
+
+  function hookRender() {
+    if (S.renderHooked) return;
+    try {
+      const scene = getScene();
+      if (scene && scene.preRender) { scene.preRender.addEventListener(applyGearHide); S.renderHooked = true; }
+    } catch (e) {}
+  }
+
+  function updateFailCenter() {
+    const ks = Object.keys(S.failGear);
+    S.failGearCenter = ks.length ? S.failGear[ks[0]].center : null;
+  }
+
+  function gearFail(g) {
+    const ac = geofs.aircraft.instance, info = failInfo(ac), tag = 'gear:' + g.key;
+    if (S.failGear[g.key]) return;
+    g.wheels.forEach(w => {   // remove all support from the wheels of this gear
+      const inst = ac.parts && ac.parts[w.p.name];
+      [w.p, inst, inst && inst.definition].forEach(o => {
+        if (!o) return;
+        if (o.suspension) { saveSet(tag, o.suspension, 'stiffness', 0); saveSet(tag, o.suspension, 'damping', 0); }
+        if (Array.isArray(o.collisionPoints)) saveSet(tag, o, 'collisionPoints', []);
+      });
+    });
+    try {
+      if (Array.isArray(ac.suspensions)) ac.suspensions.forEach(su => {
+        const nm = su && (su.name || (su.part && su.part.name));
+        if (g.wheels.some(w => w.p.name === nm)) { saveSet(tag, su, 'stiffness', 0); saveSet(tag, su, 'damping', 0); }
+      });
+    } catch (e) {}
+    const names = gearPartNames(g, info);
+    S.failGear[g.key] = { names, hide: buildHideList(names, info), center: g.center };
+    updateFailCenter();
+    applyGearHide();
+  }
+
+  function gearRestore(key) {
+    const f = S.failGear[key];
+    if (!f) return;
+    restoreTag('gear:' + key);
+    try { setGearVisible(true); } catch (e) {}
+    delete S.failGear[key];
+    updateFailCenter();
+    // hide again whatever is still failed
+    applyGearHide();
+  }
+
+  function clearFailures() {
+    Object.keys(S.failEng).forEach(engineRestore);
+    Object.keys(S.failGear).forEach(gearRestore);
+    S.failSaved.forEach(sv => { try { sv.obj[sv.key] = sv.val; } catch (e) {} });
+    S.failSaved = [];
+    S.failInfo = null;
+    S.failGearCenter = null;
+    renderFailuresPanel();
+  }
+
+  /* ---------- the tab ---------- */
+  function buildFailuresUI() {
+    failTab = document.createElement('button');
+    failTab.textContent = 'Failures';
+    Object.assign(failTab.style, {
+      position: 'fixed', left: '0', top: '38%', padding: '7px 11px 7px 9px',
+      font: '600 12px system-ui, sans-serif', color: '#fff',
+      background: 'rgba(25,25,25,.92)', border: '1px solid #888', borderLeft: 'none',
+      borderRadius: '0 7px 7px 0', cursor: 'pointer', zIndex: 99999, display: 'none'
+    });
+    failPanel = document.createElement('div');
+    Object.assign(failPanel.style, {
+      position: 'fixed', left: '10px', top: '38%', width: '190px', padding: '8px 9px 9px',
+      font: '12px system-ui, sans-serif', color: '#fff', background: 'rgba(20,20,20,.94)',
+      border: '1px solid #666', borderRadius: '8px', zIndex: 99999, display: 'none'
+    });
+    failPanel.addEventListener('click', e => e.stopPropagation());
+    failPanel.addEventListener('keydown', e => e.stopPropagation());
+    failTab.addEventListener('click', e => {
+      e.stopPropagation();
+      failPanel.style.display = failPanel.style.display === 'none' ? 'block' : 'none';
+      positionFailPanel();
+      renderFailuresPanel();
+    });
+    document.body.appendChild(failPanel);
+    document.body.appendChild(failTab);
+  }
+
+  // visibility that works both for the docked bottom-bar button and the floating fallback
+  function failTabVisible(v) {
+    if (!failTab) return;
+    failTab.__want = v;
+    failTab.style.display = v ? (failTab.__docked ? '' : 'block') : 'none';
+    if (!v && failPanel) failPanel.style.display = 'none';
+  }
+
+  // Put the button in GeoFS's bottom bar next to the other buttons (Livery selector, extra vehicles ...),
+  // copying their look. Until that bar exists, the floating tab on the left edge is used instead.
+  function dockFailTab() {
+    if (!failTab) return;
+    if (failTab.__docked && document.body.contains(failTab)) return;
+    const sample = Array.from(document.querySelectorAll('.geofs-ui-bottom button, .geofs-ui-bottom .mdl-button'))
+      .find(b => b !== failTab && b.offsetParent !== null);
+    if (!sample || !sample.parentElement) return;
+    const host = sample.parentElement;
+    failTab.removeAttribute('style');
+    failTab.className = sample.className.replace(/\bgeofs-hidden\b/g, '').trim();
+    failTab.title = 'Failures';
+    const icon = sample.querySelector('i.material-icons, .material-icons');
+    failTab.innerHTML = (icon ? '<i class="material-icons" style="vertical-align:middle;margin-right:3px">warning</i>' : '') + 'Failures';
+    host.appendChild(failTab);
+    failTab.__docked = true;
+    failTabVisible(failTab.__want !== false && !!failTab.__want);
+  }
+
+  function positionFailPanel() {
+    if (!failTab || !failPanel) return;
+    if (failTab.__docked) {
+      const r = failTab.getBoundingClientRect();
+      failPanel.style.left = Math.max(6, Math.min(window.innerWidth - 205, r.left)) + 'px';
+      failPanel.style.top = 'auto';
+      failPanel.style.bottom = (window.innerHeight - r.top + 8) + 'px';
+    } else {
+      failPanel.style.left = '10px';
+      failPanel.style.top = '38%';
+      failPanel.style.bottom = 'auto';
+    }
+  }
+
+  function renderFailuresPanel() {
+    if (!failPanel || failPanel.style.display === 'none') return;
+    failPanel.innerHTML = '';
+    positionFailPanel();
+    if (!ready()) return;
+    const info = failInfo(geofs.aircraft.instance);
+
+    const head = t => {
+      const d = document.createElement('div');
+      d.textContent = t;
+      Object.assign(d.style, { font: '700 10px system-ui, sans-serif', letterSpacing: '.08em', color: '#aaa', margin: '8px 0 3px' });
+      failPanel.appendChild(d);
+    };
+    const note = t => {
+      const d = document.createElement('div');
+      d.textContent = t;
+      Object.assign(d.style, { color: '#999', fontSize: '11px', padding: '2px 0' });
+      failPanel.appendChild(d);
+    };
+    const btn = (label, active, fn) => {
+      const b = document.createElement('button');
+      b.textContent = (active ? '\u2715 ' : '') + label + (active ? ' \u2014 failed' : '');
+      Object.assign(b.style, {
+        display: 'block', width: '100%', margin: '3px 0 0', padding: '5px 8px', textAlign: 'left',
+        font: '12px system-ui, sans-serif', color: '#fff', cursor: 'pointer', borderRadius: '5px',
+        background: active ? '#7a1f1f' : '#2b2b2b', border: '1px solid ' + (active ? '#c44' : '#555')
+      });
+      b.addEventListener('click', e => { e.stopPropagation(); fn(); renderFailuresPanel(); });
+      failPanel.appendChild(b);
+    };
+
+    head('ENGINE FAILURE');
+    if (!info.engines.length) note('No engines found');
+    else {
+      if (info.engines.length > 1) {
+        const allOn = info.engines.every(e => S.failEng[e.name]);
+        btn('All engines', allOn, () => {
+          if (allOn) info.engines.forEach(e => engineRestore(e.name));
+          else { info.engines.forEach(engineFail); toast('<span style="color:#ff8866">ALL ENGINES FAILED</span>', '#c00', 3500); }
+        });
+      }
+      info.engines.forEach(e => btn(e.label, !!S.failEng[e.name], () => {
+        if (S.failEng[e.name]) engineRestore(e.name);
+        else { engineFail(e); toast('<span style="color:#ff8866">' + e.label + ' failure</span><br><span style="font-weight:400;font-size:13px">engine out, on fire</span>', '#c00', 3500); }
+      }));
+    }
+
+    head('LANDING GEAR FAILURE');
+    const keys = ['nose', 'left', 'right', 'tail'].filter(k => info.gear[k]);
+    if (!keys.length) note('No landing gear found');
+    keys.forEach(k => {
+      const g = info.gear[k];
+      btn(g.label, !!S.failGear[k], () => {
+        if (S.failGear[k]) gearRestore(k);
+        else { gearFail(g); toast('<span style="color:#ffaa33">' + g.label + ' failure</span><br><span style="font-weight:400;font-size:13px">gear collapsed</span>', '#e80', 3500); }
+      });
+    });
+
+    head('');
+    btn('Repair all failures', false, () => { clearFailures(); toast('Failures repaired', '#2a2', 2000); });
   }
 
   /* ------------------------------------------------------------------ *
@@ -1213,6 +1670,9 @@
     S.wasOnGround = false;
     S.replayCrashed = false;
     clearVisuals();
+    failTabVisible(!pb);
+    if (pb) setGearVisible(true);           // replays show the aircraft as it was recorded
+    else rebuildFailureFx();                // back to live flying: bring engine fires back
     if (pb) {
       if (repairBtn) repairBtn.style.display = 'none';
     } else if (S.crashed) {                 // back to the live wreck
@@ -1252,7 +1712,9 @@
     // not an aircraft (wingsuit, car, boat ...): no crash physics at all
     if (isExcluded(ac)) {
       S.lastAircraft = ac;
+      failTabVisible(false);
       if (S.crashed || S.damage > 0 || S.tinted.length || S.fx.length || S.scrape.length ||
+          Object.keys(S.failEng).length || Object.keys(S.failGear).length ||
           S.replayCrashed || (repairBtn && repairBtn.style.display !== 'none')) {
         S.replayCrashed = false;
         resetDamage();
@@ -1279,6 +1741,7 @@
     }
     S.lastAircraft = ac;
     trackTape();
+    if (failTab && failTab.style.display === 'none') failTabVisible(true);
 
     // GeoFS "reset flight" / teleport: clear wreck state automatically
     try {
@@ -1311,6 +1774,7 @@
     S.wasOnGround = cur.ground;
 
     evaluateDecel();
+    enforceEngines();
     updateScrape(cur);
     continuousEffects();
   }
@@ -1318,6 +1782,8 @@
   function init() {
     buildUI();
     setInterval(tick, Q.tick);
+    setInterval(hookRender, 1000);
+    setInterval(dockFailTab, 1000);
     requestAnimationFrame(freezeLoop);
     // type crashPhysicsDebug() in the browser console to see what replay sync can see
     window.crashPhysicsDebug = () => {
@@ -1340,7 +1806,7 @@
       console.log('[Crash Physics debug]', info);
       return info;
     };
-    console.log('[GeoFS Crash Physics] v2.16.0 loaded');
+    console.log('[GeoFS Crash Physics] v3.1.0 loaded');
   }
 
   const wait = setInterval(() => {
